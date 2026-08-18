@@ -1,172 +1,90 @@
-# SuperBeacon — LoRa маяк статуса для FPV дронов
+# SuperBeacon — LoRa-система статуса для FPV дронов
 
-## 🚀 БЫСТРЫЙ СТАРТ
+Открытый (без шифрования) двусторонний LoRa-линк между наземной станцией и
+дроном. Земля передаёт команды/статусы (`GPS`, `400`, `5800`, `400+5800`, ...),
+борт подтверждает свой режим ответным маяком и выполняет действия
+(GPS spoof, отключение питания приёмника/VTX).
 
-**Новичок?** Откройте: **[START_HERE.md](START_HERE.md)**
-
-**Опытный?** Откройте: **[firmware/INDEX.md](firmware/INDEX.md)**
-
----
-
-## 📋 ЧТО ЭТО
-
-Полная прошивка открытого LoRa-маяка для FPV дронов:
-
-- **TX**: Отправляет статус (GPS, 400, 900, 5800) на 900.0 МГц без шифрования
-- **RX**: Получает маяк от второго устройства на 900.2 МГц
-- **UART**: Получает статусы от хоста и отправляет полученные маяки обратно
-- **Дальность**: 1-1.5 км в открытой местности
-- **Частота**: 900 МГц (вместо недостижимых 388 МГц)
-
----
-
-## 🎯 ТРИ КОМАНДЫ ЗАПУСКА
-
-```bash
-# Загрузить прошивку на плату
-cd firmware
-pio run -t upload
-
-# Открыть консоль для отладки
-pio device monitor -b 115200
-
-# Тестировать UART
-python firmware/uart_test.py COM6
-```
-
----
-
-## 📚 ДОКУМЕНТАЦИЯ
-
-| Файл | Назначение |
-|------|-----------|
-| **START_HERE.md** | Главный файл для начинающих |
-| [firmware/INDEX.md](firmware/INDEX.md) | Полная навигация по проекту |
-| [firmware/CHEATSHEET.md](firmware/CHEATSHEET.md) | Быстрая шпаргалка |
-| [firmware/STATUS_AND_NEXT_STEPS.md](firmware/STATUS_AND_NEXT_STEPS.md) | Как загрузить прошивку |
-| [firmware/QUICKSTART.md](firmware/QUICKSTART.md) | 8-фазный чек-лист |
-| [firmware/UPLOAD_TROUBLESHOOTING.md](firmware/UPLOAD_TROUBLESHOOTING.md) | Если ошибки при загрузке |
-| [firmware/PINOUT_CHECK.md](firmware/PINOUT_CHECK.md) | Проверка пинов |
-| [firmware/FILES_REFERENCE.md](firmware/FILES_REFERENCE.md) | Справка по файлам |
-| [firmware/README.md](firmware/README.md) | Техническое описание |
-
----
-
-## 💾 СТРУКТУРА ПРОЕКТА
+## Структура проекта
 
 ```
 SuperBeacon/
-├── START_HERE.md              ← НАЧНИТЕ ОТСЮДА!
-├── PROJECT_COMPLETE.md        ← Резюме завершённого проекта
-├── firmware/
-│   ├── INDEX.md               ← Навигация по проекту
-│   ├── CHEATSHEET.md          ← Быстрая справка
-│   ├── src/main.cpp           ← Исходный код (230 строк)
-│   ├── include/config.h       ← Параметры настройки
-│   ├── platformio.ini         ← Конфиг сборки
-│   ├── uart_test.py           ← Тестер UART (Python)
-│   └── .pio/build/esp32dev/   ← Скомпилированная прошивка
-│       └── firmware.bin       ← ЗАГРУЖАЙ ЭТО НА ПЛАТУ!
+├── Beren/                  ← прошивка GroundControl (наземная станция)
+│   ├── src/main.cpp           общий исходник маяка (роль задаётся флагом сборки)
+│   ├── include/config.h       частоты, пины, параметры LoRa
+│   └── platformio.ini         сборка ROLE_A (по умолчанию)
+│
+├── Drone/                  ← прошивки бортовой части
+│   ├── DroneControl/          LoRa-маяк борта (ESP8285 + SX1278, ROLE_B)
+│   └── MainUnit/              главный модуль (ESP32-S3): GPS-мост, управление
+│                              питанием VTX/приёмника, Wi-Fi мониторинг
+│
+├── Include/                ← документация и вспомогательные файлы
+│   ├── docs/                  вся документация (см. ниже)
+│   ├── tools/                 uart_test.py, reset_to_bootloader.py, *.ps1
+│   ├── PCB photos/            фото платы приёмной части
+│   ├── TX photos PCB/         фото платы TX-модуля
+│   ├── wifi_screenshots/      скриншоты веб-страницы MainUnit
+│   └── files_from_firmware/   дамп заводской прошивки ELRS (бэкап)
+│
+└── README.md               ← этот файл
 ```
 
----
+## Как это работает
 
-## ✅ СТАТУС ПРОЕКТА
+| Узел | Железо | Роль |
+|------|--------|------|
+| **Beren (GroundControl)** | ESP8285 + SX1278 | Принимает команду по UART, шлёт её в эфир на **450.000 МГц** (4 раза/с, префикс `G`); слушает ответ борта на 455.000 МГц и отдаёт его в UART |
+| **Drone/DroneControl** | ESP8285 + SX1278 | Слушает 450.000 МГц, передаёт команду в MainUnit по UART; свой режим непрерывно шлёт обратно на **455.000 МГц** |
+| **Drone/MainUnit** | ESP32-S3 | Мост GPS ⇄ полётный контроллер; по командам делает GPS spoof (30 с), отключает питание приёмника (20 с) или VTX (30 с); Wi-Fi точка `GPS Tester` с веб-страницей `http://192.168.1.1/` |
 
-- ✅ Код готов (main.cpp + config.h)
-- ✅ Компиляция успешна (0 ошибок)
-- ✅ Прошивка скомпилирована (0.29 MB)
-- ✅ Документация полная (9 файлов)
-- ⏳ Загрузка на плату (требует USB)
+Ключевые параметры (частоты 450/455 МГц, SF10, 17 дБм, UART 4800) — в
+`include/config.h` каждой прошивки. Диапазон SX1278 — 410–525 МГц.
+Пакеты не шифруются, единственная защита от шума — магический префикс `SB`.
 
----
+⚠️ **Beren и Drone/DroneControl собираются из одного исходника**, но роль
+зашита в `include/config.h` каждой папки: Beren — всегда `ROLE_A`,
+Drone/DroneControl — всегда `ROLE_B` (сборка с чужой ролью даёт ошибку
+компиляции). Изменения логики вносите в обе копии.
 
-## 🔧 ГЛАВНЫЕ ПАРАМЕТРЫ
+## Быстрый старт
 
-Редактируйте в `firmware/include/config.h`:
+```bash
+# Наземная станция
+cd Beren && pio run -t upload
 
-```cpp
-// Частоты
-#define BEACON_TX_FREQ_MHZ   900.0    // Отправка
-#define BEACON_RX_FREQ_MHZ   900.2    // Приём
+# Маяк борта
+cd Drone/DroneControl && pio run -t upload
 
-// Роль
-#define ROLE_A                        // Пульт/земля
-// #define ROLE_B                      // Дрон/второе устройство
+# Главный модуль борта
+cd Drone/MainUnit && pio run -t upload
 
-// Мощность и дальность
-#define LORA_TX_POWER_DBM    17        // 0-20 дБм
-#define LORA_SPREADING_FACTOR 9        // 7-12 (больше = дальше)
+# Тест UART с компьютера
+python Include/tools/uart_test.py COM6
 ```
 
----
+## Документация (Include/docs/)
 
-## 📞 ЧТО ДЕЛАТЬ ЕСЛИ...
+| Файл | Назначение |
+|------|-----------|
+| [START_HERE.md](Include/docs/START_HERE.md) | С чего начать новичку |
+| [INDEX.md](Include/docs/INDEX.md) | Навигация по проекту |
+| [FIRMWARE_TECHNICAL.md](Include/docs/FIRMWARE_TECHNICAL.md) | Техническое описание маяка: протокол, частоты, пины |
+| [QUICKSTART.md](Include/docs/QUICKSTART.md) | Пошаговый чек-лист запуска |
+| [CHEATSHEET.md](Include/docs/CHEATSHEET.md) | Быстрая шпаргалка команд |
+| [PINOUT_CHECK.md](Include/docs/PINOUT_CHECK.md) | Проверка распиновки SX1278 (обязательно перед прошивкой!) |
+| [UPLOAD_TROUBLESHOOTING.md](Include/docs/UPLOAD_TROUBLESHOOTING.md) | Если прошивка не загружается |
+| [STATUS_AND_NEXT_STEPS.md](Include/docs/STATUS_AND_NEXT_STEPS.md) | Статус проекта и следующие шаги |
+| [FILES_REFERENCE.md](Include/docs/FILES_REFERENCE.md) | Справка по файлам |
+| [PROJECT_COMPLETE.md](Include/docs/PROJECT_COMPLETE.md), [FINAL_CHECKLIST.md](Include/docs/FINAL_CHECKLIST.md), [FIRMWARE_UPLOAD_STATUS.md](Include/docs/FIRMWARE_UPLOAD_STATUS.md) | Итоги и чек-листы |
 
-| Ситуация | Действие |
+⚠️ Пути внутри старых документов могут ссылаться на прежнюю структуру
+(`firmware/`, `Main unit/`) — актуальная структура описана здесь.
+
+## Типичные проблемы
+
+| Проблема | Решение |
 |----------|---------|
-| Не знаю с чего начать | Откройте [START_HERE.md](START_HERE.md) |
-| Загрузка не работает | Смотрите [firmware/UPLOAD_TROUBLESHOOTING.md](firmware/UPLOAD_TROUBLESHOOTING.md) |
-| Радио не инициализируется | Смотрите [firmware/PINOUT_CHECK.md](firmware/PINOUT_CHECK.md) |
-| Нужна быстрая справка | Смотрите [firmware/CHEATSHEET.md](firmware/CHEATSHEET.md) |
-| Хочу полный процесс | Смотрите [firmware/QUICKSTART.md](firmware/QUICKSTART.md) |
-
----
-
-## 🎯 ТИПИЧНЫЕ ПРОБЛЕМЫ И РЕШЕНИЯ
-
-**"Ошибка компиляции"**
-```bash
-cd firmware && pio run -t clean && pio run
-```
-
-**"Не загружается на плату"**
-→ Смотри [firmware/UPLOAD_TROUBLESHOOTING.md](firmware/UPLOAD_TROUBLESHOOTING.md)
-
-**"Radio init failed"**
-→ Пины неправильные, смотри [firmware/PINOUT_CHECK.md](firmware/PINOUT_CHECK.md)
-
-**"Два устройства не слышат друг друга"**
-→ Проверь что одно отправляет на 900.0 МГц, другое слушает на 900.0 МГц
-
----
-
-## 📊 ТЕСТИРОВАНИЕ
-
-Используй встроенный Python-скрипт:
-
-```bash
-python firmware/uart_test.py COM6
-```
-
-Скрипт:
-- Отправляет тестовые статусы (GPS, 400, 900, 5800)
-- Показывает ответные маяки от второго устройства
-- Выводит RSSI и SNR
-
----
-
-## 📚 ДОКУМЕНТ
-
-- **Platform**: PlatformIO + Arduino Framework
-- **MCU**: ESP32
-- **LoRa модуль**: SX1278
-- **Частота**: 900 МГц (ISM banda)
-- **Мощность**: до 20 дБм
-- **Дальность**: 1-1.5 км
-- **UART**: 115200 бод
-- **Формат**: открытый маяк (без шифрования)
-
----
-
-## 🚀 СЛЕДУЮЩИЕ ШАГИ
-
-1. **Прочитайте** [START_HERE.md](START_HERE.md)
-2. **Следуйте** инструкциям в [firmware/STATUS_AND_NEXT_STEPS.md](firmware/STATUS_AND_NEXT_STEPS.md)
-3. **Загрузите** прошивку: `pio run -t upload`
-4. **Проверьте** консоль: `pio device monitor -b 115200`
-5. **Тестируйте** UART: `python firmware/uart_test.py COM6`
-
----
-
-**Готово к полётам! ✈️🚁**
+| `Radio init failed` в консоли | Неверные пины SX1278 — см. [PINOUT_CHECK.md](Include/docs/PINOUT_CHECK.md) |
+| Не загружается на плату | [UPLOAD_TROUBLESHOOTING.md](Include/docs/UPLOAD_TROUBLESHOOTING.md), `Include/tools/reset_to_bootloader.py` |
+| Устройства не слышат друг друга | Проверьте: одно ROLE_A, второе ROLE_B, одинаковые настройки LoRa |
