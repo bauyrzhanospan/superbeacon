@@ -1,0 +1,7 @@
+# PlatformIO build output
+.pio/
+**/.pio/
+
+# IDE / OS
+.vscode/
+.DS_Store

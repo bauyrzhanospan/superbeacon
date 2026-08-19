@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include <SoftwareSerial.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <stdarg.h>
@@ -58,45 +58,51 @@ struct NmeaBridgeBuffer {
     size_t length = 0;
 };
 
-struct GpsBridgeState {
+// GPS receive-only assembly state (NMEA line + UBX frame reassembly). MainUnit
+// only listens to the GPS now, so nothing is forwarded on completion.
+struct GpsReceiveState {
     bool nmeaActive = false;
     bool ubxActive = false;
     NmeaBridgeBuffer nmea;
     UbxStreamParser ubx;
 };
 
-HardwareSerial GpsUart(1);
-HardwareSerial FlightControllerUart(2);
-#if defined(ESP_LINK_UART0)
-HardwareSerial EspLinkUart(0);
-#elif defined(ESP_LINK_HARDWARE_UART_DIAGNOSTIC)
+// UART controller assignment on this board:
+//   UART0 (GPIO43/44) -> USB console / logs via the onboard CH343 bridge
+//   UART1 (GPIO15/16) -> DroneControl ESP link (LoRa beacon)
+//   UART2 (GPIO5 RX)  -> GPS, receive only
+HardwareSerial GpsUart(2);
 HardwareSerial EspLinkUart(1);
-#else
-SoftwareSerial EspLinkUart;
-#endif
 WebServer WebServerInstance(80);
 
 portMUX_TYPE StateMux = portMUX_INITIALIZER_UNLOCKED;
 
 SatelliteCounts RealSatelliteCounts;
 GpsProtocol CurrentGpsProtocol = GpsProtocol::Unknown;
-uint32_t SpoofGpsUntilMs = 0;
-uint32_t ReceiverPowerOffUntilMs = 0;
-uint32_t VtxPowerOffUntilMs = 0;
 
+// Power-gate OFF deadlines (0 = powered on). A gate is OFF while now < deadline.
+uint32_t GpsPowerOffUntilMs = 0;
+uint32_t ReceiverPowerOffUntilMs = 0;
+uint32_t Vtx1PowerOffUntilMs = 0;
+uint32_t Vtx2PowerOffUntilMs = 0;
+
+bool GpsPowerEnabled = true;
 bool ReceiverPowerEnabled = true;
-bool VtxPowerEnabled = true;
+bool Vtx1PowerEnabled = true;
+bool Vtx2PowerEnabled = true;
 
 uint32_t LastBeaconAnnouncementMs = 0;
 uint32_t BeaconAnnouncementCounter = 0;
 uint32_t EspLinkReceivedByteCount = 0;
-uint32_t LastGpsSpoofBurstMs = 0;
 uint32_t LastGpsTrafficMs = 0;
-uint32_t LastFcTrafficMs = 0;
 char LocalBeaconText[Config::LOCAL_BEACON_BUFFER_SIZE] = {};
 char EspLineBuffer[Config::ESP_LINE_BUFFER_SIZE] = {};
 size_t EspLineLength = 0;
 String RecentLogBuffer;
+
+Preferences SettingsStorage;
+uint16_t ControlFrequencyMhz = Config::DEFAULT_CONTROL_FREQ_MHZ;
+char ControlFrequencyToken[8] = {};
 
 const IPAddress AccessPointIp(192, 168, 1, 1);
 const IPAddress AccessPointSubnet(255, 255, 255, 0);
@@ -123,9 +129,10 @@ const char MainPageHtml[] PROGMEM = R"HTML(
 <body>
   <h1>GPS Tester</h1>
   <div class="toolbar">
-    <div id="spoof-status" class="status">Состояние: активен</div>
+    <div id="gps-status" class="status">GPS: питание включено</div>
     <div class="hint">История хранится в браузере. Новая запись добавляется каждые 2 секунды.</div>
     <button id="clear-history" type="button">Очистить историю</button>
+    <a href="/settings" style="color:#93c5fd;">Настройки</a>
   </div>
   <div id="history" class="list"></div>
 
@@ -133,7 +140,7 @@ const char MainPageHtml[] PROGMEM = R"HTML(
     const STORAGE_KEY = 'gps-tester-history-v1';
     const HISTORY_LIMIT = 200;
     const historyRoot = document.getElementById('history');
-    const spoofStatus = document.getElementById('spoof-status');
+    const gpsStatus = document.getElementById('gps-status');
     const clearButton = document.getElementById('clear-history');
 
     function loadHistory() {
@@ -186,8 +193,8 @@ GALILEO: ${item.galileo}
       }
 
       const data = await response.json();
-      spoofStatus.textContent = 'Состояние: активен';
-      spoofStatus.classList.toggle('active', data.spoofActive);
+      gpsStatus.textContent = data.gpsOff ? 'GPS: питание отключено' : 'GPS: питание включено';
+      gpsStatus.classList.toggle('active', data.gpsOff);
 
       const items = loadHistory();
       items.unshift({
@@ -211,6 +218,120 @@ GALILEO: ${item.galileo}
     setInterval(() => {
       poll().catch((error) => console.error('Poll failed', error));
     }, 2000);
+  </script>
+</body>
+</html>
+)HTML";
+
+const char SettingsPageHtml[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Настройки частот</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #111827; color: #f9fafb; margin: 0; padding: 16px; }
+    h1 { margin-top: 0; font-size: 24px; }
+    .card { background: #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 16px; max-width: 480px; }
+    .card h2 { margin: 0 0 12px; font-size: 18px; }
+    .options { display: flex; gap: 12px; flex-wrap: wrap; }
+    .options label { display: flex; align-items: center; gap: 6px; background: #030712; border: 1px solid #374151; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+    .options input:checked + span { color: #60a5fa; font-weight: bold; }
+    button { background: #2563eb; color: white; border: none; border-radius: 8px; padding: 10px 14px; cursor: pointer; font-size: 16px; }
+    button:disabled { background: #374151; cursor: wait; }
+    .hint { color: #9ca3af; font-size: 13px; margin-top: 8px; }
+    #save-status { margin-left: 12px; }
+    #save-status.ok { color: #34d399; }
+    #save-status.error { color: #f87171; }
+    a { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Настройки частот</h1>
+  <div class="card">
+    <h2>Частота управления, МГц</h2>
+    <div id="control-options" class="options">Загрузка...</div>
+  </div>
+  <div class="card">
+    <h2>Видеоканалы</h2>
+    <div class="hint">Видеолинки всегда включены: VTX1 = 1200 МГц, VTX2 = 2400+5800 МГц. В эфир передаётся <code id="beacon-preview">X+1200+2400+5800</code>.</div>
+  </div>
+  <div class="card">
+    <button id="save" type="button">Сохранить</button>
+    <span id="save-status"></span>
+    <div class="hint">Настройки сохраняются в энергонезависимой памяти MainUnit и применяются сразу.</div>
+  </div>
+  <p><a href="/">← На главную</a></p>
+
+  <script>
+    const controlRoot = document.getElementById('control-options');
+    const beaconPreview = document.getElementById('beacon-preview');
+    const saveButton = document.getElementById('save');
+    const saveStatus = document.getElementById('save-status');
+
+    function renderOptions(root, name, options, selected) {
+      root.innerHTML = options.map((value) => {
+        const checked = value === selected ? ' checked' : '';
+        return `<label><input type="radio" name="${name}" value="${value}"${checked}><span>${value}</span></label>`;
+      }).join('');
+    }
+
+    function selectedValue(name) {
+      const input = document.querySelector(`input[name="${name}"]:checked`);
+      return input ? input.value : null;
+    }
+
+    function updateBeaconPreview() {
+      const control = selectedValue('control');
+      beaconPreview.textContent = (control || 'X') + '+1200+2400+5800';
+    }
+
+    async function load() {
+      const response = await fetch('/api/settings', { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error('HTTP ' + response.status);
+      }
+      const data = await response.json();
+      renderOptions(controlRoot, 'control', data.controlOptions, data.control);
+      controlRoot.addEventListener('change', updateBeaconPreview);
+      updateBeaconPreview();
+    }
+
+    async function save() {
+      const control = selectedValue('control');
+      if (!control) {
+        return;
+      }
+
+      saveButton.disabled = true;
+      saveStatus.textContent = '';
+      try {
+        const body = 'control=' + encodeURIComponent(control);
+        const response = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body
+        });
+        if (!response.ok) {
+          throw new Error('HTTP ' + response.status);
+        }
+        saveStatus.textContent = 'Сохранено';
+        saveStatus.className = 'ok';
+      } catch (error) {
+        console.error('Save failed', error);
+        saveStatus.textContent = 'Ошибка сохранения';
+        saveStatus.className = 'error';
+      } finally {
+        saveButton.disabled = false;
+      }
+    }
+
+    saveButton.addEventListener('click', save);
+    load().catch((error) => {
+      console.error('Load failed', error);
+      controlRoot.textContent = 'Ошибка загрузки';
+    });
   </script>
 </body>
 </html>
@@ -332,27 +453,20 @@ SatelliteCounts readRealSatelliteCounts() {
     return counts;
 }
 
+// When the GPS power gate is off we report 0 satellites everywhere in the UI.
 SatelliteCounts readPublicSatelliteCounts(uint32_t now) {
     portENTER_CRITICAL(&StateMux);
-    const bool spoofActive = isDeadlineActive(now, SpoofGpsUntilMs);
-    const SatelliteCounts counts = spoofActive ? SatelliteCounts{} : RealSatelliteCounts;
+    const bool gpsOff = isDeadlineActive(now, GpsPowerOffUntilMs);
+    const SatelliteCounts counts = gpsOff ? SatelliteCounts{} : RealSatelliteCounts;
     portEXIT_CRITICAL(&StateMux);
     return counts;
 }
 
-bool isGpsSpoofActive(uint32_t now) {
+bool isGpsPoweredOff(uint32_t now) {
     portENTER_CRITICAL(&StateMux);
-    const bool active = isDeadlineActive(now, SpoofGpsUntilMs);
+    const bool active = isDeadlineActive(now, GpsPowerOffUntilMs);
     portEXIT_CRITICAL(&StateMux);
     return active;
-}
-
-void setGpsSpoofUntil(uint32_t untilMs) {
-    portENTER_CRITICAL(&StateMux);
-    if (!isLater(SpoofGpsUntilMs, untilMs)) {
-        SpoofGpsUntilMs = untilMs;
-    }
-    portEXIT_CRITICAL(&StateMux);
 }
 
 void updateConstellationCount(char constellation, uint8_t count) {
@@ -408,9 +522,9 @@ void logEvent(const char* tag, const char* format, ...) {
 
     char fullLine[240] = {};
     snprintf(fullLine, sizeof(fullLine), "[%s] %s", tag, message);
-#if !defined(ESP_LINK_UART0)
+    // Serial is the native USB CDC console (independent of the UART0 ESP link),
+    // so logs can be watched over USB without disturbing the DroneControl link.
     Serial.println(fullLine);
-#endif
     appendRecentLog(fullLine);
 }
 
@@ -429,6 +543,51 @@ void announceLocalBeacon(const char* reason) {
     LastBeaconAnnouncementMs = millis();
 }
 
+bool isAllowedFrequency(uint16_t value, const uint16_t* options, size_t optionCount) {
+    for (size_t index = 0; index < optionCount; ++index) {
+        if (options[index] == value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The transmitted beacon is always "X+1200+2400+5800" where X is the operator
+// selected control channel. Only X changes; the two video channels are fixed.
+void rebuildFrequencyTokens() {
+    snprintf(ControlFrequencyToken, sizeof(ControlFrequencyToken), "%u", ControlFrequencyMhz);
+    snprintf(LocalBeaconText, sizeof(LocalBeaconText), "%u+%s", ControlFrequencyMhz, Config::FIXED_VIDEO_TOKENS);
+}
+
+void loadRadioSettings() {
+    SettingsStorage.begin(Config::SETTINGS_NVS_NAMESPACE, false);
+
+    uint16_t control = SettingsStorage.getUShort(Config::SETTINGS_KEY_CONTROL_FREQ, Config::DEFAULT_CONTROL_FREQ_MHZ);
+
+    if (!isAllowedFrequency(control,
+                            Config::CONTROL_FREQ_OPTIONS_MHZ,
+                            sizeof(Config::CONTROL_FREQ_OPTIONS_MHZ) / sizeof(Config::CONTROL_FREQ_OPTIONS_MHZ[0]))) {
+        control = Config::DEFAULT_CONTROL_FREQ_MHZ;
+    }
+
+    ControlFrequencyMhz = control;
+    rebuildFrequencyTokens();
+    logEvent("SETTINGS", "loaded control=%u MHz beacon='%s'", ControlFrequencyMhz, LocalBeaconText);
+}
+
+void saveRadioSettings() {
+    SettingsStorage.putUShort(Config::SETTINGS_KEY_CONTROL_FREQ, ControlFrequencyMhz);
+    logEvent("SETTINGS", "saved control=%u MHz", ControlFrequencyMhz);
+}
+
+void scheduleGpsPowerOff(uint32_t now) {
+    const uint32_t candidate = now + Config::GPS_POWER_OFF_MS;
+    if (!isLater(GpsPowerOffUntilMs, candidate)) {
+        GpsPowerOffUntilMs = candidate;
+    }
+    logEvent("POWER", "gps OFF timer started for %lu ms", static_cast<unsigned long>(Config::GPS_POWER_OFF_MS));
+}
+
 void scheduleReceiverPowerOff(uint32_t now) {
     const uint32_t candidate = now + Config::RECEIVER_POWER_OFF_MS;
     if (!isLater(ReceiverPowerOffUntilMs, candidate)) {
@@ -437,17 +596,33 @@ void scheduleReceiverPowerOff(uint32_t now) {
     logEvent("POWER", "receiver OFF timer started for %lu ms", static_cast<unsigned long>(Config::RECEIVER_POWER_OFF_MS));
 }
 
-void scheduleVtxPowerOff(uint32_t now) {
+void scheduleVtx1PowerOff(uint32_t now) {
     const uint32_t candidate = now + Config::VTX_POWER_OFF_MS;
-    if (!isLater(VtxPowerOffUntilMs, candidate)) {
-        VtxPowerOffUntilMs = candidate;
+    if (!isLater(Vtx1PowerOffUntilMs, candidate)) {
+        Vtx1PowerOffUntilMs = candidate;
     }
-    logEvent("POWER", "vtx OFF timer started for %lu ms", static_cast<unsigned long>(Config::VTX_POWER_OFF_MS));
+    logEvent("POWER", "vtx1 (1200) OFF timer started for %lu ms", static_cast<unsigned long>(Config::VTX_POWER_OFF_MS));
+}
+
+void scheduleVtx2PowerOff(uint32_t now) {
+    const uint32_t candidate = now + Config::VTX_POWER_OFF_MS;
+    if (!isLater(Vtx2PowerOffUntilMs, candidate)) {
+        Vtx2PowerOffUntilMs = candidate;
+    }
+    logEvent("POWER", "vtx2 (2400+5800) OFF timer started for %lu ms", static_cast<unsigned long>(Config::VTX_POWER_OFF_MS));
 }
 
 void updatePowerOutputs(uint32_t now) {
+    const bool gpsShouldBeOn = !isDeadlineActive(now, GpsPowerOffUntilMs);
     const bool receiverShouldBeOn = !isDeadlineActive(now, ReceiverPowerOffUntilMs);
-    const bool vtxShouldBeOn = !isDeadlineActive(now, VtxPowerOffUntilMs);
+    const bool vtx1ShouldBeOn = !isDeadlineActive(now, Vtx1PowerOffUntilMs);
+    const bool vtx2ShouldBeOn = !isDeadlineActive(now, Vtx2PowerOffUntilMs);
+
+    if (gpsShouldBeOn != GpsPowerEnabled) {
+        GpsPowerEnabled = gpsShouldBeOn;
+        setPowerPin(Config::GPS_POWER_GATE_PIN, GpsPowerEnabled);
+        logEvent("POWER", "gps -> %s", GpsPowerEnabled ? "ON" : "OFF");
+    }
 
     if (receiverShouldBeOn != ReceiverPowerEnabled) {
         ReceiverPowerEnabled = receiverShouldBeOn;
@@ -455,124 +630,17 @@ void updatePowerOutputs(uint32_t now) {
         logEvent("POWER", "receiver -> %s", ReceiverPowerEnabled ? "ON" : "OFF");
     }
 
-    if (vtxShouldBeOn != VtxPowerEnabled) {
-        VtxPowerEnabled = vtxShouldBeOn;
-        setPowerPin(Config::VTX_POWER_GATE_PIN, VtxPowerEnabled);
-        logEvent("POWER", "vtx -> %s", VtxPowerEnabled ? "ON" : "OFF");
-    }
-}
-
-void writeNmeaSentence(const char* body) {
-    uint8_t checksum = 0;
-    for (const char* cursor = body; *cursor != '\0'; ++cursor) {
-        checksum ^= static_cast<uint8_t>(*cursor);
+    if (vtx1ShouldBeOn != Vtx1PowerEnabled) {
+        Vtx1PowerEnabled = vtx1ShouldBeOn;
+        setPowerPin(Config::VTX1_POWER_GATE_PIN, Vtx1PowerEnabled);
+        logEvent("POWER", "vtx1 -> %s", Vtx1PowerEnabled ? "ON" : "OFF");
     }
 
-    FlightControllerUart.print('$');
-    FlightControllerUart.print(body);
-    FlightControllerUart.print('*');
-    if (checksum < 16) {
-        FlightControllerUart.print('0');
+    if (vtx2ShouldBeOn != Vtx2PowerEnabled) {
+        Vtx2PowerEnabled = vtx2ShouldBeOn;
+        setPowerPin(Config::VTX2_POWER_GATE_PIN, Vtx2PowerEnabled);
+        logEvent("POWER", "vtx2 -> %s", Vtx2PowerEnabled ? "ON" : "OFF");
     }
-    FlightControllerUart.print(checksum, HEX);
-    FlightControllerUart.print("\r\n");
-}
-
-void writeLe16(uint8_t* target, size_t offset, uint16_t value) {
-    target[offset] = static_cast<uint8_t>(value & 0xFF);
-    target[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
-}
-
-void writeLe32(uint8_t* target, size_t offset, uint32_t value) {
-    target[offset] = static_cast<uint8_t>(value & 0xFF);
-    target[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
-    target[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFF);
-    target[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFF);
-}
-
-void sendUbxFrame(uint8_t messageClass, uint8_t messageId, const uint8_t* payload, uint16_t payloadLength);
-
-void forwardFlightControllerBytes(const uint8_t* bytes, size_t length) {
-    if (bytes == nullptr || length == 0) {
-        return;
-    }
-    FlightControllerUart.write(bytes, length);
-}
-
-void sendZeroUbxNavStatus(uint32_t now) {
-    uint8_t navStatus[16] = {};
-    writeLe32(navStatus, 0, now);
-    sendUbxFrame(0x01, 0x03, navStatus, sizeof(navStatus));
-}
-
-void sendZeroUbxNavSol(uint32_t now) {
-    uint8_t navSol[52] = {};
-    writeLe32(navSol, 0, now);
-    navSol[47] = 0;
-    sendUbxFrame(0x01, 0x06, navSol, sizeof(navSol));
-}
-
-void sendZeroUbxNavPvt(uint32_t now) {
-    uint8_t navPvt[92] = {};
-    writeLe32(navPvt, 0, now);
-    writeLe16(navPvt, 4, 2026);
-    navPvt[6] = 1;
-    navPvt[7] = 1;
-    navPvt[20] = 0;
-    navPvt[23] = 0;
-    sendUbxFrame(0x01, 0x07, navPvt, sizeof(navPvt));
-}
-
-void sendZeroUbxNavSat(uint32_t now) {
-    uint8_t navSat[8] = {};
-    writeLe32(navSat, 0, now);
-    navSat[4] = 1;
-    navSat[5] = 0;
-    sendUbxFrame(0x01, 0x35, navSat, sizeof(navSat));
-}
-
-void sendUbxFrame(uint8_t messageClass, uint8_t messageId, const uint8_t* payload, uint16_t payloadLength) {
-    uint8_t checksumA = 0;
-    uint8_t checksumB = 0;
-
-    auto writeAndChecksum = [&](uint8_t value) {
-        FlightControllerUart.write(value);
-        checksumA = static_cast<uint8_t>(checksumA + value);
-        checksumB = static_cast<uint8_t>(checksumB + checksumA);
-    };
-
-    FlightControllerUart.write(0xB5);
-    FlightControllerUart.write(0x62);
-    writeAndChecksum(messageClass);
-    writeAndChecksum(messageId);
-    writeAndChecksum(static_cast<uint8_t>(payloadLength & 0xFF));
-    writeAndChecksum(static_cast<uint8_t>((payloadLength >> 8) & 0xFF));
-
-    for (uint16_t index = 0; index < payloadLength; ++index) {
-        writeAndChecksum(payload[index]);
-    }
-
-    FlightControllerUart.write(checksumA);
-    FlightControllerUart.write(checksumB);
-}
-
-void sendZeroUbxFrames(uint32_t now) {
-    sendZeroUbxNavStatus(now);
-    sendZeroUbxNavSol(now);
-    sendZeroUbxNavPvt(now);
-    sendZeroUbxNavSat(now);
-}
-
-void sendZeroGpsBurst(uint32_t now) {
-    writeNmeaSentence("GPGGA,000000.00,0000.0000,N,00000.0000,E,0,00,99.99,0.0,M,0.0,M,,");
-    writeNmeaSentence("GPRMC,000000.00,V,0000.0000,N,00000.0000,E,0.0,0.0,010100,,,N");
-    writeNmeaSentence("GPGSA,A,1,,,,,,,,,,,,,99.99,99.99,99.99");
-    writeNmeaSentence("GLGSA,A,1,,,,,,,,,,,,,99.99,99.99,99.99");
-    writeNmeaSentence("GPGSV,1,1,0");
-    writeNmeaSentence("GLGSV,1,1,0");
-    writeNmeaSentence("GAGSV,1,1,0");
-    writeNmeaSentence("GBGSV,1,1,0");
-    sendZeroUbxFrames(now);
 }
 
 bool validateNmeaChecksum(const char* sentence) {
@@ -812,222 +880,65 @@ UbxParseResult feedUbxParser(UbxStreamParser& parser, uint8_t byteValue) {
     return UbxParseResult::Pending;
 }
 
-void feedNmeaParser(char* lineBuffer, size_t& lineLength, uint8_t byteValue) {
-    if (byteValue == '$') {
-        lineLength = 0;
-        lineBuffer[lineLength++] = '$';
-        return;
-    }
-
-    if (lineLength == 0) {
-        return;
-    }
-
-    if (byteValue == '\r') {
-        return;
-    }
-
-    if (byteValue == '\n') {
-        lineBuffer[lineLength] = '\0';
-        processNmeaSentence(lineBuffer);
-        lineLength = 0;
-        return;
-    }
-
-    if (lineLength < Config::NMEA_LINE_BUFFER_SIZE - 1) {
-        lineBuffer[lineLength++] = static_cast<char>(byteValue);
-    } else {
-        lineLength = 0;
-    }
-}
-
-bool shouldSpoofNmeaSentenceType(const char* sentenceType) {
-    if (sentenceType == nullptr) {
-        return false;
-    }
-
-    const size_t length = strlen(sentenceType);
-    if (length < 6) {
-        return false;
-    }
-
-    const char* sentenceKind = sentenceType + length - 3;
-    return strcmp(sentenceKind, "GGA") == 0 ||
-           strcmp(sentenceKind, "RMC") == 0 ||
-           strcmp(sentenceKind, "GSA") == 0 ||
-           strcmp(sentenceKind, "GSV") == 0;
-}
-
-void writeSpoofedNmeaSentence(const char* sentenceType) {
-    if (sentenceType == nullptr || strlen(sentenceType) < 6) {
-        return;
-    }
-
-    const char talker0 = sentenceType[1];
-    const char talker1 = sentenceType[2];
-    const char* sentenceKind = sentenceType + strlen(sentenceType) - 3;
-    char body[96] = {};
-
-    if (strcmp(sentenceKind, "GGA") == 0) {
-        snprintf(body,
-                 sizeof(body),
-                 "%c%cGGA,000000.00,0000.0000,N,00000.0000,E,0,00,99.99,0.0,M,0.0,M,,",
-                 talker0,
-                 talker1);
-        writeNmeaSentence(body);
-        return;
-    }
-
-    if (strcmp(sentenceKind, "RMC") == 0) {
-        snprintf(body,
-                 sizeof(body),
-                 "%c%cRMC,000000.00,V,0000.0000,N,00000.0000,E,0.0,0.0,010100,,,N",
-                 talker0,
-                 talker1);
-        writeNmeaSentence(body);
-        return;
-    }
-
-    if (strcmp(sentenceKind, "GSA") == 0) {
-        snprintf(body, sizeof(body), "%c%cGSA,A,1,,,,,,,,,,,,,99.99,99.99,99.99", talker0, talker1);
-        writeNmeaSentence(body);
-        return;
-    }
-
-    if (strcmp(sentenceKind, "GSV") == 0) {
-        snprintf(body, sizeof(body), "%c%cGSV,1,1,0", talker0, talker1);
-        writeNmeaSentence(body);
-    }
-}
-
-bool shouldSpoofUbxFrame(uint8_t messageClass, uint8_t messageId) {
-    if (messageClass != 0x01) {
-        return false;
-    }
-
-    return messageId == 0x03 || messageId == 0x06 || messageId == 0x07 || messageId == 0x35;
-}
-
-void writeSpoofedUbxFrame(uint8_t messageId, uint32_t now) {
-    switch (messageId) {
-        case 0x03:
-            sendZeroUbxNavStatus(now);
-            break;
-        case 0x06:
-            sendZeroUbxNavSol(now);
-            break;
-        case 0x07:
-            sendZeroUbxNavPvt(now);
-            break;
-        case 0x35:
-            sendZeroUbxNavSat(now);
-            break;
-        default:
-            break;
-    }
-}
-
-void handleCompletedNmeaSentence(const char* sentence, uint32_t now) {
-    if (sentence == nullptr || sentence[0] == '\0') {
-        return;
-    }
-
-    processNmeaSentence(sentence);
-
-    char sentenceType[8] = {};
-    const bool hasSentenceType = copyCsvField(sentence, 0, sentenceType, sizeof(sentenceType));
-    if (hasSentenceType && isGpsSpoofActive(now) && shouldSpoofNmeaSentenceType(sentenceType)) {
-        writeSpoofedNmeaSentence(sentenceType);
-        LastGpsSpoofBurstMs = now;
-        return;
-    }
-
-    FlightControllerUart.print(sentence);
-    FlightControllerUart.print("\r\n");
-}
-
-void handleCompletedUbxFrame(const UbxStreamParser& parser, uint32_t now) {
-    processUbxFrame(parser.messageClass, parser.messageId, parser.payload, parser.payloadLength);
-
-    if (isGpsSpoofActive(now) && shouldSpoofUbxFrame(parser.messageClass, parser.messageId)) {
-        writeSpoofedUbxFrame(parser.messageId, now);
-        LastGpsSpoofBurstMs = now;
-        return;
-    }
-
-    forwardFlightControllerBytes(parser.rawFrame, parser.frameLength);
-}
-
-void flushBufferedNmea(const NmeaBridgeBuffer& nmea) {
-    if (nmea.length == 0) {
-        return;
-    }
-
-    FlightControllerUart.write(reinterpret_cast<const uint8_t*>(nmea.sentence), nmea.length);
-}
-
 void resetNmeaBridge(NmeaBridgeBuffer& nmea) {
     nmea.length = 0;
     nmea.sentence[0] = '\0';
 }
 
-void handleGpsByteForBridge(uint8_t byteValue, uint32_t now, GpsBridgeState& bridge) {
-    if (bridge.nmeaActive) {
+// Receive-only GPS byte handler: reassembles NMEA sentences / UBX frames and
+// updates the satellite counts. Nothing is forwarded — the flight controller
+// gets the GPS stream directly on its own parallel tap.
+void handleGpsByteForParsing(uint8_t byteValue, GpsReceiveState& gps) {
+    if (gps.nmeaActive) {
         if (byteValue == '\r') {
             return;
         }
 
         if (byteValue == '\n') {
-            bridge.nmea.sentence[bridge.nmea.length] = '\0';
-            handleCompletedNmeaSentence(bridge.nmea.sentence, now);
-            resetNmeaBridge(bridge.nmea);
-            bridge.nmeaActive = false;
+            gps.nmea.sentence[gps.nmea.length] = '\0';
+            processNmeaSentence(gps.nmea.sentence);
+            resetNmeaBridge(gps.nmea);
+            gps.nmeaActive = false;
             return;
         }
 
-        if (bridge.nmea.length < Config::NMEA_LINE_BUFFER_SIZE - 1) {
-            bridge.nmea.sentence[bridge.nmea.length++] = static_cast<char>(byteValue);
+        if (gps.nmea.length < Config::NMEA_LINE_BUFFER_SIZE - 1) {
+            gps.nmea.sentence[gps.nmea.length++] = static_cast<char>(byteValue);
             return;
         }
 
-        flushBufferedNmea(bridge.nmea);
-        FlightControllerUart.write(byteValue);
-        resetNmeaBridge(bridge.nmea);
-        bridge.nmeaActive = false;
+        resetNmeaBridge(gps.nmea);
+        gps.nmeaActive = false;
         return;
     }
 
-    if (bridge.ubxActive) {
-        const UbxParseResult parseResult = feedUbxParser(bridge.ubx, byteValue);
+    if (gps.ubxActive) {
+        const UbxParseResult parseResult = feedUbxParser(gps.ubx, byteValue);
         if (parseResult == UbxParseResult::Pending) {
             return;
         }
 
         if (parseResult == UbxParseResult::Complete) {
-            handleCompletedUbxFrame(bridge.ubx, now);
-        } else {
-            forwardFlightControllerBytes(bridge.ubx.rawFrame, bridge.ubx.frameLength);
+            processUbxFrame(gps.ubx.messageClass, gps.ubx.messageId, gps.ubx.payload, gps.ubx.payloadLength);
         }
 
-        resetUbxParser(bridge.ubx);
-        bridge.ubxActive = false;
+        resetUbxParser(gps.ubx);
+        gps.ubxActive = false;
         return;
     }
 
     if (byteValue == '$') {
-        bridge.nmeaActive = true;
-        bridge.nmea.sentence[0] = '$';
-        bridge.nmea.length = 1;
+        gps.nmeaActive = true;
+        gps.nmea.sentence[0] = '$';
+        gps.nmea.length = 1;
         return;
     }
 
     if (byteValue == 0xB5) {
-        bridge.ubxActive = true;
-        startUbxFrame(bridge.ubx);
+        gps.ubxActive = true;
+        startUbxFrame(gps.ubx);
         return;
     }
-
-    FlightControllerUart.write(byteValue);
 }
 
 bool extractStatusToken(const char* sourceLine, char* target, size_t targetSize) {
@@ -1076,6 +987,11 @@ bool extractStatusToken(const char* sourceLine, char* target, size_t targetSize)
     return target[0] != '\0';
 }
 
+// Match the received command against the gate rules:
+//   "GPS"                -> cut GPS power (also forces 0 satellites in the UI)
+//   control token (X)    -> cut the control receiver (RX)
+//   "1200"               -> cut video channel 1 (VTX1)
+//   both "2400" & "5800" -> cut video channel 2 (VTX2); either one alone does not
 void handleEspLinkStatus(const char* statusText, uint32_t now) {
     char normalizedStatus[Config::ESP_LINE_BUFFER_SIZE] = {};
     normalizeStatusToken(statusText, normalizedStatus, sizeof(normalizedStatus));
@@ -1085,34 +1001,46 @@ void handleEspLinkStatus(const char* statusText, uint32_t now) {
 
     logEvent("ESP8268", "received status raw='%s' normalized='%s'", statusText, normalizedStatus);
 
-    if (equalsIgnoreCase(normalizedStatus, "GPS")) {
-        setGpsSpoofUntil(now + Config::GPS_SPOOF_DURATION_MS);
-        logEvent("GPS", "spoof requested for %lu ms", static_cast<unsigned long>(Config::GPS_SPOOF_DURATION_MS));
-        return;
-    }
-
     char tokenBuffer[Config::ESP_LINE_BUFFER_SIZE] = {};
     strncpy(tokenBuffer, normalizedStatus, sizeof(tokenBuffer) - 1);
 
-    bool receiverMatch = false;
-    bool vtxMatch = false;
+    bool hasGps = false;
+    bool hasControl = false;
+    bool has1200 = false;
+    bool has2400 = false;
+    bool has5800 = false;
 
     char* context = nullptr;
     for (char* token = strtok_r(tokenBuffer, "+", &context); token != nullptr; token = strtok_r(nullptr, "+", &context)) {
         trimInPlace(token);
-        if (equalsIgnoreCase(token, Config::SELF_RECEIVER_TOKEN)) {
-            receiverMatch = true;
+        if (equalsIgnoreCase(token, "GPS")) {
+            hasGps = true;
         }
-        if (equalsIgnoreCase(token, Config::SELF_VTX_TOKEN)) {
-            vtxMatch = true;
+        if (equalsIgnoreCase(token, ControlFrequencyToken)) {
+            hasControl = true;
+        }
+        if (equalsIgnoreCase(token, "1200")) {
+            has1200 = true;
+        }
+        if (equalsIgnoreCase(token, "2400")) {
+            has2400 = true;
+        }
+        if (equalsIgnoreCase(token, "5800")) {
+            has5800 = true;
         }
     }
 
-    if (receiverMatch) {
+    if (hasGps) {
+        scheduleGpsPowerOff(now);
+    }
+    if (hasControl) {
         scheduleReceiverPowerOff(now);
     }
-    if (vtxMatch) {
-        scheduleVtxPowerOff(now);
+    if (has1200) {
+        scheduleVtx1PowerOff(now);
+    }
+    if (has2400 && has5800) {
+        scheduleVtx2PowerOff(now);
     }
 }
 
@@ -1154,6 +1082,51 @@ void handleRootPage() {
     WebServerInstance.send(200, "text/html; charset=utf-8", MainPageHtml);
 }
 
+void handleSettingsPage() {
+    WebServerInstance.sendHeader("Cache-Control", "no-store");
+    WebServerInstance.send(200, "text/html; charset=utf-8", SettingsPageHtml);
+}
+
+void sendSettingsJson(int statusCode) {
+    char payload[160] = {};
+    snprintf(payload,
+             sizeof(payload),
+             "{\"control\":%u,\"controlOptions\":[%u,%u,%u]}",
+             ControlFrequencyMhz,
+             Config::CONTROL_FREQ_OPTIONS_MHZ[0],
+             Config::CONTROL_FREQ_OPTIONS_MHZ[1],
+             Config::CONTROL_FREQ_OPTIONS_MHZ[2]);
+
+    WebServerInstance.sendHeader("Cache-Control", "no-store");
+    WebServerInstance.send(statusCode, "application/json", payload);
+}
+
+void handleSettingsApiGet() {
+    sendSettingsJson(200);
+}
+
+void handleSettingsApiPost() {
+    const long control = WebServerInstance.arg("control").toInt();
+
+    const bool controlValid =
+        control > 0 &&
+        isAllowedFrequency(static_cast<uint16_t>(control),
+                           Config::CONTROL_FREQ_OPTIONS_MHZ,
+                           sizeof(Config::CONTROL_FREQ_OPTIONS_MHZ) / sizeof(Config::CONTROL_FREQ_OPTIONS_MHZ[0]));
+
+    if (!controlValid) {
+        WebServerInstance.sendHeader("Cache-Control", "no-store");
+        WebServerInstance.send(400, "application/json", "{\"error\":\"invalid frequency\"}");
+        return;
+    }
+
+    ControlFrequencyMhz = static_cast<uint16_t>(control);
+    saveRadioSettings();
+    rebuildFrequencyTokens();
+    announceLocalBeacon("settings");
+    sendSettingsJson(200);
+}
+
 void handleLogsPage() {
     WebServerInstance.sendHeader("Cache-Control", "no-store");
     WebServerInstance.send(200, "text/plain; charset=utf-8", RecentLogBuffer.length() > 0 ? RecentLogBuffer : "(no logs yet)\n");
@@ -1162,18 +1135,18 @@ void handleLogsPage() {
 void handleSatelliteApi() {
     const uint32_t now = millis();
     const SatelliteCounts counts = readPublicSatelliteCounts(now);
-    const bool spoofActive = isGpsSpoofActive(now);
+    const bool gpsOff = isGpsPoweredOff(now);
     const GpsProtocol protocol = readCurrentProtocol();
 
     char payload[192] = {};
     snprintf(payload,
              sizeof(payload),
-             "{\"gps\":%u,\"glonass\":%u,\"beidou\":%u,\"galileo\":%u,\"spoofActive\":%s,\"protocol\":\"%s\",\"historyLimit\":%u}",
+             "{\"gps\":%u,\"glonass\":%u,\"beidou\":%u,\"galileo\":%u,\"gpsOff\":%s,\"protocol\":\"%s\",\"historyLimit\":%u}",
              counts.gps,
              counts.glonass,
              counts.beidou,
              counts.galileo,
-             spoofActive ? "true" : "false",
+             gpsOff ? "true" : "false",
              protocol == GpsProtocol::Nmea ? "nmea" : (protocol == GpsProtocol::Ubx ? "ubx" : "unknown"),
              static_cast<unsigned>(Config::WEB_HISTORY_LIMIT_HINT));
 
@@ -1190,6 +1163,9 @@ void startWifiAccessPoint() {
 
 void startWebServer() {
     WebServerInstance.on("/", HTTP_GET, handleRootPage);
+    WebServerInstance.on("/settings", HTTP_GET, handleSettingsPage);
+    WebServerInstance.on("/api/settings", HTTP_GET, handleSettingsApiGet);
+    WebServerInstance.on("/api/settings", HTTP_POST, handleSettingsApiPost);
     WebServerInstance.on("/logs", HTTP_GET, handleLogsPage);
     WebServerInstance.on("/api/satellites", HTTP_GET, handleSatelliteApi);
     WebServerInstance.onNotFound(handleRootPage);
@@ -1197,30 +1173,14 @@ void startWebServer() {
     logEvent("WiFi", "web server started on port 80");
 }
 
-void emitSpoofBurstIfNeeded(uint32_t now) {
-    const bool spoofActive = isGpsSpoofActive(now);
-    if (!spoofActive) {
-        LastGpsSpoofBurstMs = 0;
-        return;
-    }
-
-    if (LastGpsSpoofBurstMs == 0 || static_cast<uint32_t>(now - LastGpsSpoofBurstMs) >= Config::GPS_SPOOF_PERIOD_MS) {
-        sendZeroGpsBurst(now);
-        LastGpsSpoofBurstMs = now;
-    }
-}
-
 void gpsTask(void* parameter) {
     (void)parameter;
 
-    GpsBridgeState bridgeState;
+    GpsReceiveState gpsState;
 
-    logEvent("MAIN", "transparent GPS/FC bridge started");
+    logEvent("MAIN", "GPS receive-only parser started (parallel tap, no TX to GPS)");
 
     for (;;) {
-        const uint32_t now = millis();
-        emitSpoofBurstIfNeeded(now);
-
         while (GpsUart.available() > 0) {
             const int rawValue = GpsUart.read();
             if (rawValue < 0) {
@@ -1228,19 +1188,7 @@ void gpsTask(void* parameter) {
             }
 
             LastGpsTrafficMs = millis();
-            const uint8_t byteValue = static_cast<uint8_t>(rawValue);
-            handleGpsByteForBridge(byteValue, now, bridgeState);
-        }
-
-        while (FlightControllerUart.available() > 0) {
-            const int rawValue = FlightControllerUart.read();
-            if (rawValue < 0) {
-                break;
-            }
-
-            LastFcTrafficMs = millis();
-            const uint8_t byteValue = static_cast<uint8_t>(rawValue);
-            GpsUart.write(byteValue);
+            handleGpsByteForParsing(static_cast<uint8_t>(rawValue), gpsState);
         }
 
         vTaskDelay(pdMS_TO_TICKS(1));
@@ -1248,71 +1196,60 @@ void gpsTask(void* parameter) {
 }
 
 void configurePeripherals() {
-    snprintf(LocalBeaconText, sizeof(LocalBeaconText), "%s+%s", Config::SELF_RECEIVER_TOKEN, Config::SELF_VTX_TOKEN);
-
-    pinMode(Config::VTX_POWER_GATE_PIN, OUTPUT);
+    pinMode(Config::VTX1_POWER_GATE_PIN, OUTPUT);
+    pinMode(Config::VTX2_POWER_GATE_PIN, OUTPUT);
     pinMode(Config::RX_POWER_GATE_PIN, OUTPUT);
-    setPowerPin(Config::VTX_POWER_GATE_PIN, true);
+    pinMode(Config::GPS_POWER_GATE_PIN, OUTPUT);
+    setPowerPin(Config::VTX1_POWER_GATE_PIN, true);
+    setPowerPin(Config::VTX2_POWER_GATE_PIN, true);
     setPowerPin(Config::RX_POWER_GATE_PIN, true);
+    setPowerPin(Config::GPS_POWER_GATE_PIN, true);
 
     GpsUart.setRxBufferSize(2048);
-    FlightControllerUart.setTxBufferSize(2048);
-#if !defined(ESP_LINK_HARDWARE_UART_DIAGNOSTIC)
-    GpsUart.begin(Config::GPS_UART_BAUD, SERIAL_8N1, Config::GPS_UART_RX_PIN, Config::GPS_UART_TX_PIN);
-#endif
-    FlightControllerUart.begin(Config::FC_UART_BAUD, SERIAL_8N1, Config::FC_UART_RX_PIN, Config::FC_UART_TX_PIN);
+    // GPS on UART2, RX-only: TX pin is left unassigned so MainUnit never drives
+    // the GPS line (it is a parallel tap off the FC's GPS feed).
+    GpsUart.begin(Config::GPS_UART_BAUD, SERIAL_8N1, Config::GPS_UART_RX_PIN, -1);
 
-#if defined(ESP_LINK_HARDWARE_UART_DIAGNOSTIC)
+    // DroneControl ESP link on UART1. UART0 is left for the USB console, so the
+    // logEvent() output stays visible over the CH343 bridge.
     EspLinkUart.begin(Config::ESP8268_UART_BAUD,
                       SERIAL_8N1,
                       Config::ESP8268_SOFT_RX_PIN,
                       Config::ESP8268_SOFT_TX_PIN);
-    logEvent("DIAG", "ESP link uses hardware UART1; GPS bridge is disabled for this test");
-#elif defined(ESP_LINK_UART0)
-    EspLinkUart.begin(Config::ESP8268_UART_BAUD,
-                      SERIAL_8N1,
-                      Config::ESP8268_SOFT_RX_PIN,
-                      Config::ESP8268_SOFT_TX_PIN);
-    logEvent("CFG", "ESP link uses hardware UART0; USB UART logs are disabled");
-#else
-    EspLinkUart.begin(Config::ESP8268_UART_BAUD,
-                      SWSERIAL_8N1,
-                      Config::ESP8268_SOFT_RX_PIN,
-                      Config::ESP8268_SOFT_TX_PIN,
-                      false);
-#endif
-
     logEvent("CFG",
-             "gps_uart=%lu fc_uart=%lu esp_uart=%lu",
-             static_cast<unsigned long>(Config::GPS_UART_BAUD),
-             static_cast<unsigned long>(Config::FC_UART_BAUD),
-             static_cast<unsigned long>(Config::ESP8268_UART_BAUD));
-    logEvent("CFG",
-             "pins gps(tx=%d rx=%d) fc(tx=%d rx=%d) esp(tx=%d rx=%d) vtx=%d rx=%d",
-             Config::GPS_UART_TX_PIN,
-             Config::GPS_UART_RX_PIN,
-             Config::FC_UART_TX_PIN,
-             Config::FC_UART_RX_PIN,
+             "uarts: console=UART0(USB) esp=UART1(gpio%d/%d) gps=UART2(gpio%d rx)",
              Config::ESP8268_SOFT_TX_PIN,
              Config::ESP8268_SOFT_RX_PIN,
-             Config::VTX_POWER_GATE_PIN,
-             Config::RX_POWER_GATE_PIN);
+             Config::GPS_UART_RX_PIN);
+
+    logEvent("CFG",
+             "gps_uart=%lu esp_uart=%lu",
+             static_cast<unsigned long>(Config::GPS_UART_BAUD),
+             static_cast<unsigned long>(Config::ESP8268_UART_BAUD));
+    logEvent("CFG",
+             "pins gps_rx=%d esp(tx=%d rx=%d) gates[vtx1=%d vtx2=%d rx=%d gps=%d]",
+             Config::GPS_UART_RX_PIN,
+             Config::ESP8268_SOFT_TX_PIN,
+             Config::ESP8268_SOFT_RX_PIN,
+             Config::VTX1_POWER_GATE_PIN,
+             Config::VTX2_POWER_GATE_PIN,
+             Config::RX_POWER_GATE_PIN,
+             Config::GPS_POWER_GATE_PIN);
 }
 
 void printRuntimeState(uint32_t now) {
     static uint32_t lastPrintMs = 0;
-    static bool lastSpoofActive = false;
+    static bool lastGpsOff = false;
     static GpsProtocol lastProtocol = GpsProtocol::Unknown;
 
-    const bool spoofActive = isGpsSpoofActive(now);
+    const bool gpsOff = isGpsPoweredOff(now);
     const GpsProtocol protocol = readCurrentProtocol();
     const SatelliteCounts counts = readPublicSatelliteCounts(now);
     const bool gpsConnected = isLinkConnected(now, LastGpsTrafficMs, Config::COMM_TIMEOUT_MS);
-    const bool fcConnected = isLinkConnected(now, LastFcTrafficMs, Config::COMM_TIMEOUT_MS);
 
-    if (spoofActive != lastSpoofActive) {
-        logEvent("GPS", "spoof %s", spoofActive ? "ACTIVE" : "INACTIVE");
-        lastSpoofActive = spoofActive;
+    if (gpsOff != lastGpsOff) {
+        logEvent("GPS", "power %s", gpsOff ? "OFF" : "ON");
+        lastGpsOff = gpsOff;
     }
     if (protocol != lastProtocol) {
         const char* protocolText = protocol == GpsProtocol::Nmea ? "NMEA" : (protocol == GpsProtocol::Ubx ? "UBX" : "UNKNOWN");
@@ -1325,59 +1262,65 @@ void printRuntimeState(uint32_t now) {
     }
     lastPrintMs = now;
 
-    uint32_t spoofRemainingMs = 0;
+    uint32_t gpsRemainingMs = 0;
     uint32_t receiverRemainingMs = 0;
-    uint32_t vtxRemainingMs = 0;
+    uint32_t vtx1RemainingMs = 0;
+    uint32_t vtx2RemainingMs = 0;
     portENTER_CRITICAL(&StateMux);
-    if (isDeadlineActive(now, SpoofGpsUntilMs)) {
-        spoofRemainingMs = SpoofGpsUntilMs - now;
+    if (isDeadlineActive(now, GpsPowerOffUntilMs)) {
+        gpsRemainingMs = GpsPowerOffUntilMs - now;
     }
     if (isDeadlineActive(now, ReceiverPowerOffUntilMs)) {
         receiverRemainingMs = ReceiverPowerOffUntilMs - now;
     }
-    if (isDeadlineActive(now, VtxPowerOffUntilMs)) {
-        vtxRemainingMs = VtxPowerOffUntilMs - now;
+    if (isDeadlineActive(now, Vtx1PowerOffUntilMs)) {
+        vtx1RemainingMs = Vtx1PowerOffUntilMs - now;
+    }
+    if (isDeadlineActive(now, Vtx2PowerOffUntilMs)) {
+        vtx2RemainingMs = Vtx2PowerOffUntilMs - now;
     }
     portEXIT_CRITICAL(&StateMux);
 
     logEvent("STATE",
-             "sat[g=%u gl=%u b=%u ga=%u] gps=%s fc=%s spoof=%s(%lu ms) power[vtx=%s rx=%s] timers[vtx=%lu ms rx=%lu ms] esp_rx[bytes=%lu pin16=%d]",
+             "sat[g=%u gl=%u b=%u ga=%u] gps=%s power[gps=%s vtx1=%s vtx2=%s rx=%s] "
+             "timers[gps=%lu vtx1=%lu vtx2=%lu rx=%lu ms] esp_rx[bytes=%lu]",
              counts.gps,
              counts.glonass,
              counts.beidou,
              counts.galileo,
              gpsConnected ? "connected" : "disconnected",
-             fcConnected ? "connected" : "disconnected",
-             spoofActive ? "ON" : "OFF",
-             static_cast<unsigned long>(spoofRemainingMs),
-             VtxPowerEnabled ? "ON" : "OFF",
+             GpsPowerEnabled ? "ON" : "OFF",
+             Vtx1PowerEnabled ? "ON" : "OFF",
+             Vtx2PowerEnabled ? "ON" : "OFF",
              ReceiverPowerEnabled ? "ON" : "OFF",
-             static_cast<unsigned long>(vtxRemainingMs),
+             static_cast<unsigned long>(gpsRemainingMs),
+             static_cast<unsigned long>(vtx1RemainingMs),
+             static_cast<unsigned long>(vtx2RemainingMs),
              static_cast<unsigned long>(receiverRemainingMs),
-             static_cast<unsigned long>(EspLinkReceivedByteCount),
-             digitalRead(Config::ESP8268_SOFT_RX_PIN));
+             static_cast<unsigned long>(EspLinkReceivedByteCount));
 }
 
 }  // namespace
 
 void setup() {
-#if !defined(ESP_LINK_UART0)
     Serial.begin(Config::DEBUG_BAUD);
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && (ARDUINO_USB_CDC_ON_BOOT == 1)
+    // Never block the firmware if no USB host is attached (this runs on a drone).
+    Serial.setTxTimeoutMs(0);
+#endif
     delay(200);
     Serial.println();
     Serial.println("Main unit starting...");
-#endif
 
+    loadRadioSettings();
     configurePeripherals();
     startWifiAccessPoint();
     startWebServer();
     const uint32_t bootNow = millis();
     LastGpsTrafficMs = bootNow;
-    LastFcTrafficMs = bootNow;
     announceLocalBeacon("boot");
-    logEvent("BOOT", "main unit started in RAW GPS debug mode");
+    logEvent("BOOT", "main unit started (GPS parallel tap, 4 power gates)");
 
-#if !defined(ESP_LINK_HARDWARE_UART_DIAGNOSTIC)
     xTaskCreatePinnedToCore(gpsTask,
                             "gpsTask",
                             Config::GPS_TASK_STACK_WORDS,
@@ -1385,7 +1328,6 @@ void setup() {
                             Config::GPS_TASK_PRIORITY,
                             nullptr,
                             Config::GPS_TASK_CORE);
-#endif
 }
 
 void loop() {
