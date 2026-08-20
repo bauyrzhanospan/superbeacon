@@ -78,6 +78,17 @@ WebServer WebServerInstance(80);
 portMUX_TYPE StateMux = portMUX_INITIALIZER_UNLOCKED;
 
 SatelliteCounts RealSatelliteCounts;
+// Last time (millis) each constellation's count was refreshed by a GSV/NAV-SAT.
+// Used to expire stale counts so the UI drops when satellites fall out of view.
+uint32_t SatGpsSeenMs = 0;
+uint32_t SatGlonassSeenMs = 0;
+uint32_t SatBeidouSeenMs = 0;
+uint32_t SatGalileoSeenMs = 0;
+// The GPS may emit NMEA and UBX simultaneously; each reports a different metric
+// (NMEA GSV = satellites in view, UBX NAV-SAT = all tracked). Counting both into
+// one store makes them overwrite each other and flicker to 0. Lock onto the
+// first protocol that delivers a satellite update and ignore the other.
+GpsProtocol SatCountSource = GpsProtocol::Unknown;
 GpsProtocol CurrentGpsProtocol = GpsProtocol::Unknown;
 
 // Power-gate OFF deadlines (0 = powered on). A gate is OFF while now < deadline.
@@ -118,8 +129,6 @@ const char MainPageHtml[] PROGMEM = R"HTML(
     body { font-family: Arial, sans-serif; background: #111827; color: #f9fafb; margin: 0; padding: 16px; }
     h1 { margin-top: 0; font-size: 24px; }
     .toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
-    .status { padding: 8px 12px; border-radius: 999px; background: #1f2937; }
-    .status.active { background: #7f1d1d; }
     button { background: #2563eb; color: white; border: none; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
     .list { display: flex; flex-direction: column; gap: 12px; }
     pre { margin: 0; background: #030712; border: 1px solid #374151; border-radius: 12px; padding: 12px; white-space: pre-wrap; }
@@ -129,7 +138,6 @@ const char MainPageHtml[] PROGMEM = R"HTML(
 <body>
   <h1>GPS Tester</h1>
   <div class="toolbar">
-    <div id="gps-status" class="status">GPS: питание включено</div>
     <div class="hint">История хранится в браузере. Новая запись добавляется каждые 2 секунды.</div>
     <button id="clear-history" type="button">Очистить историю</button>
     <a href="/settings" style="color:#93c5fd;">Настройки</a>
@@ -140,7 +148,6 @@ const char MainPageHtml[] PROGMEM = R"HTML(
     const STORAGE_KEY = 'gps-tester-history-v1';
     const HISTORY_LIMIT = 200;
     const historyRoot = document.getElementById('history');
-    const gpsStatus = document.getElementById('gps-status');
     const clearButton = document.getElementById('clear-history');
 
     function loadHistory() {
@@ -193,8 +200,6 @@ GALILEO: ${item.galileo}
       }
 
       const data = await response.json();
-      gpsStatus.textContent = data.gpsOff ? 'GPS: питание отключено' : 'GPS: питание включено';
-      gpsStatus.classList.toggle('active', data.gpsOff);
 
       const items = loadHistory();
       items.unshift({
@@ -457,8 +462,33 @@ SatelliteCounts readRealSatelliteCounts() {
 SatelliteCounts readPublicSatelliteCounts(uint32_t now) {
     portENTER_CRITICAL(&StateMux);
     const bool gpsOff = isDeadlineActive(now, GpsPowerOffUntilMs);
-    const SatelliteCounts counts = gpsOff ? SatelliteCounts{} : RealSatelliteCounts;
+    SatelliteCounts counts = RealSatelliteCounts;
+    const uint32_t gpsSeen = SatGpsSeenMs;
+    const uint32_t glonassSeen = SatGlonassSeenMs;
+    const uint32_t beidouSeen = SatBeidouSeenMs;
+    const uint32_t galileoSeen = SatGalileoSeenMs;
     portEXIT_CRITICAL(&StateMux);
+
+    if (gpsOff) {
+        return SatelliteCounts{};
+    }
+
+    // Expire any constellation whose count has not been refreshed recently, so a
+    // shrinking sky (or a whole constellation dropping out) is reflected instead
+    // of latching the last higher value. Unsigned subtraction handles wrap.
+    const uint32_t window = Config::GPS_SATELLITE_STALE_MS;
+    if (static_cast<uint32_t>(now - gpsSeen) > window) {
+        counts.gps = 0;
+    }
+    if (static_cast<uint32_t>(now - glonassSeen) > window) {
+        counts.glonass = 0;
+    }
+    if (static_cast<uint32_t>(now - beidouSeen) > window) {
+        counts.beidou = 0;
+    }
+    if (static_cast<uint32_t>(now - galileoSeen) > window) {
+        counts.galileo = 0;
+    }
     return counts;
 }
 
@@ -470,19 +500,24 @@ bool isGpsPoweredOff(uint32_t now) {
 }
 
 void updateConstellationCount(char constellation, uint8_t count) {
+    const uint32_t now = millis();
     portENTER_CRITICAL(&StateMux);
     switch (constellation) {
         case 'P':
             RealSatelliteCounts.gps = count;
+            SatGpsSeenMs = now;
             break;
         case 'L':
             RealSatelliteCounts.glonass = count;
+            SatGlonassSeenMs = now;
             break;
         case 'B':
             RealSatelliteCounts.beidou = count;
+            SatBeidouSeenMs = now;
             break;
         case 'A':
             RealSatelliteCounts.galileo = count;
+            SatGalileoSeenMs = now;
             break;
         default:
             break;
@@ -491,8 +526,15 @@ void updateConstellationCount(char constellation, uint8_t count) {
 }
 
 void updateCountsFromNavSat(const SatelliteCounts& counts) {
+    const uint32_t now = millis();
     portENTER_CRITICAL(&StateMux);
     RealSatelliteCounts = counts;
+    // NAV-SAT is a full snapshot of every tracked constellation, so refresh all
+    // freshness stamps at once.
+    SatGpsSeenMs = now;
+    SatGlonassSeenMs = now;
+    SatBeidouSeenMs = now;
+    SatGalileoSeenMs = now;
     portEXIT_CRITICAL(&StateMux);
 }
 
@@ -720,6 +762,12 @@ void processNmeaSentence(const char* sentence) {
     const int parsedCount = atoi(totalSatellites);
     const uint8_t safeCount = static_cast<uint8_t>(max(0, min(255, parsedCount)));
 
+    // Lock satellite counting to NMEA unless UBX already claimed it.
+    if (SatCountSource == GpsProtocol::Ubx) {
+        return;
+    }
+    SatCountSource = GpsProtocol::Nmea;
+
     switch (sentenceType[2]) {
         case 'P':
             updateConstellationCount('P', safeCount);
@@ -776,6 +824,12 @@ void processUbxFrame(uint8_t messageClass, uint8_t messageId, const uint8_t* pay
                 break;
         }
     }
+
+    // Lock satellite counting to UBX unless NMEA already claimed it.
+    if (SatCountSource == GpsProtocol::Nmea) {
+        return;
+    }
+    SatCountSource = GpsProtocol::Ubx;
 
     updateCountsFromNavSat(counts);
 }
@@ -1135,18 +1189,16 @@ void handleLogsPage() {
 void handleSatelliteApi() {
     const uint32_t now = millis();
     const SatelliteCounts counts = readPublicSatelliteCounts(now);
-    const bool gpsOff = isGpsPoweredOff(now);
     const GpsProtocol protocol = readCurrentProtocol();
 
     char payload[192] = {};
     snprintf(payload,
              sizeof(payload),
-             "{\"gps\":%u,\"glonass\":%u,\"beidou\":%u,\"galileo\":%u,\"gpsOff\":%s,\"protocol\":\"%s\",\"historyLimit\":%u}",
+             "{\"gps\":%u,\"glonass\":%u,\"beidou\":%u,\"galileo\":%u,\"protocol\":\"%s\",\"historyLimit\":%u}",
              counts.gps,
              counts.glonass,
              counts.beidou,
              counts.galileo,
-             gpsOff ? "true" : "false",
              protocol == GpsProtocol::Nmea ? "nmea" : (protocol == GpsProtocol::Ubx ? "ubx" : "unknown"),
              static_cast<unsigned>(Config::WEB_HISTORY_LIMIT_HINT));
 

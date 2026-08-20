@@ -48,7 +48,12 @@ static constexpr char SETTINGS_KEY_CONTROL_FREQ[] = "ctrl_freq";
 static constexpr uint32_t COMM_TIMEOUT_MS = 20000UL;
 static constexpr uint32_t RECEIVER_POWER_OFF_MS = 3000UL;   // RX off duration
 static constexpr uint32_t VTX_POWER_OFF_MS = 3000UL;        // VTX1/VTX2 off duration
-static constexpr uint32_t GPS_POWER_OFF_MS = 10000UL;       // GPS off duration
+static constexpr uint32_t GPS_POWER_OFF_MS = 4000UL;        // GPS off duration
+// A per-constellation satellite count is only refreshed when a GSV/NAV-SAT for
+// that constellation arrives. If none arrives within this window we report 0 for
+// it, so the UI count drops when satellites (or a whole constellation) fall out
+// of view instead of latching the last higher value.
+static constexpr uint32_t GPS_SATELLITE_STALE_MS = 2000UL;
 static constexpr uint32_t ESP8268_ANNOUNCE_PERIOD_MS = 1000UL;
 static constexpr uint32_t DEBUG_STATE_PRINT_PERIOD_MS = 2000UL;
 static constexpr uint32_t DEBUG_BEACON_LOG_PERIODIC_EVERY = 20UL;
